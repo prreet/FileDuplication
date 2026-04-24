@@ -1,0 +1,183 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: MD5-based file deduplication mini project using FastAPI, S3, and DynamoDB.
+
+Parameters:
+  JwtSecretKey:
+    Type: String
+    NoEcho: true
+    Description: Secret key used to sign JWT access tokens.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 512
+    Environment:
+      Variables:
+        APP_NAME: Cloud Based Improved File Handling and Duplication Removal Using MD5
+        API_PREFIX: /api
+        STORAGE_BACKEND: aws
+        AWS_REGION: !Ref AWS::Region
+        S3_BUCKET_NAME: !Ref FileBucket
+        DYNAMODB_TABLE_NAME: !Ref MetadataTable
+        DYNAMODB_MD5_INDEX_NAME: md5_hash-index
+        FILE_OWNER_INDEX_NAME: owner_user_id-upload_time-index
+        USERS_TABLE_NAME: !Ref UsersTable
+        MAX_FILE_SIZE_MB: 10
+        CORS_ORIGINS: "*"
+        PRESIGNED_URL_EXPIRY_SECONDS: 3600
+        JWT_SECRET_KEY: !Ref JwtSecretKey
+        ACCESS_TOKEN_EXPIRE_MINUTES: 480
+
+Resources:
+  FileBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - GET
+            AllowedOrigins:
+              - "*"
+            ExposedHeaders:
+              - ETag
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicReadForWebsite
+            Effect: Allow
+            Principal: "*"
+            Action:
+              - s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+
+  MetadataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: file_id
+          AttributeType: S
+        - AttributeName: md5_hash
+          AttributeType: S
+        - AttributeName: upload_time
+          AttributeType: S
+        - AttributeName: owner_user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: file_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: md5_hash-index
+          KeySchema:
+            - AttributeName: md5_hash
+              KeyType: HASH
+            - AttributeName: upload_time
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: owner_user_id-upload_time-index
+          KeySchema:
+            - AttributeName: owner_user_id
+              KeyType: HASH
+            - AttributeName: upload_time
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: email
+          KeyType: HASH
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: app.main.handler
+      Events:
+        ProxyApi:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MetadataTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+        - Statement:
+            Effect: Allow
+            Action:
+              - dynamodb:Query
+            Resource:
+              - !GetAtt MetadataTable.Arn
+              - !Sub "${MetadataTable.Arn}/index/md5_hash-index"
+              - !Sub "${MetadataTable.Arn}/index/owner_user_id-upload_time-index"
+        - Statement:
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub "${FileBucket.Arn}/*"
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL of the deployed API
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+
+  BucketName:
+    Description: S3 bucket used for file storage
+    Value: !Ref FileBucket
+
+  DynamoTableName:
+    Description: DynamoDB table storing file metadata
+    Value: !Ref MetadataTable
+
+  UsersTableName:
+    Description: DynamoDB table storing user accounts
+    Value: !Ref UsersTable
+
+  FrontendBucketName:
+    Description: S3 bucket hosting the React frontend
+    Value: !Ref FrontendBucket
+
+  FrontendWebsiteUrl:
+    Description: Website URL for the S3-hosted frontend
+    Value: !GetAtt FrontendBucket.WebsiteURL
